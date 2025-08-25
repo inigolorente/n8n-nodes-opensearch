@@ -11,14 +11,18 @@ import { jsonParse, NodeApiError, NodeConnectionType } from 'n8n-workflow';
 
 import omit from 'lodash/omit';
 import {
-	openSearchApiRequest,
-	openSearchApiRequestAllItems,
 	openSearchBulkApiRequest,
+	executeDocumentSearch,
+	applySimpleMapping,
+	buildDocumentBody,
+	handleBulkOperation,
+	executeDocumentOperation,
+	executeIndexOperation,
 } from './GenericFunctions';
 
 import { documentFields, documentOperations, indexFields, indexOperations } from './descriptions';
 
-import type { DocumentGetAllOptions, FieldsUiValues } from './types';
+import type { DocumentGetAllOptions, DocumentSearchOptions } from './types';
 
 export class OpenSearch implements INodeType {
 	description: INodeTypeDescription = {
@@ -90,44 +94,31 @@ export class OpenSearch implements INodeType {
 					//             document: delete
 					// ----------------------------------------
 
-					// https://www.elastic.co/guide/en/openSearch/reference/current/docs-delete.html
-
 					const indexId = this.getNodeParameter('indexId', i);
 					const documentId = this.getNodeParameter('documentId', i);
 
 					if (bulkOperation) {
-						bulkBody[i] = JSON.stringify({
-							delete: {
-								_index: indexId,
-								_id: documentId,
-							},
-						});
+						handleBulkOperation(bulkBody, i, 'delete', indexId as string, documentId as string);
 					} else {
-						const endpoint = `/${indexId}/_doc/${documentId}`;
-						responseData = await openSearchApiRequest.call(this, 'DELETE', endpoint);
+						responseData = await executeDocumentOperation.call(this, 'DELETE', indexId as string, documentId as string);
 					}
 				} else if (operation === 'get') {
 					// ----------------------------------------
 					//              document: get
 					// ----------------------------------------
 
-					// https://www.elastic.co/guide/en/openSearch/reference/current/docs-get.html
-
 					const indexId = this.getNodeParameter('indexId', i);
 					const documentId = this.getNodeParameter('documentId', i);
+					const options = this.getNodeParameter('options', i);
+					const simple = this.getNodeParameter('simple', i) as boolean;
 
 					const qs = {} as IDataObject;
-					const options = this.getNodeParameter('options', i);
-
 					if (Object.keys(options).length) {
 						Object.assign(qs, options);
 						qs._source = true;
 					}
 
-					const endpoint = `/${indexId}/_doc/${documentId}`;
-					responseData = await openSearchApiRequest.call(this, 'GET', endpoint, {}, qs);
-
-					const simple = this.getNodeParameter('simple', i) as IDataObject;
+					responseData = await executeDocumentOperation.call(this, 'GET', indexId as string, documentId as string, undefined, qs);
 
 					if (simple) {
 						responseData = {
@@ -140,171 +131,124 @@ export class OpenSearch implements INodeType {
 					//            document: getAll
 					// ----------------------------------------
 
-					// https://www.elastic.co/guide/en/openSearch/reference/current/search-search.html
-
 					const indexId = this.getNodeParameter('indexId', i);
+					const options = this.getNodeParameter('options', i) as DocumentGetAllOptions;
+					const returnAll = this.getNodeParameter('returnAll', 0);
+					const simple = this.getNodeParameter('simple', 0) as boolean;
 
 					const body = {} as IDataObject;
-					const qs = {} as IDataObject;
-					const options = this.getNodeParameter('options', i) as DocumentGetAllOptions;
-					// const paginate = this.getNodeParameter('paginate', i) as boolean;
 
-					if (Object.keys(options).length) {
-						const { query, ...rest } = options;
-						if (query) {
-							Object.assign(
-								body,
-								jsonParse(query, { errorMessage: "Invalid JSON in 'Query' option" }),
-							);
+					// Handle query parameter if provided
+					if (options.query) {
+						const parsedQuery = jsonParse(options.query, { errorMessage: "Invalid JSON in 'Query' option" }) as IDataObject;
+
+						// Only validate if the user provided a query string
+						if (!parsedQuery.query || typeof parsedQuery.query !== 'object' || Object.keys(parsedQuery.query as IDataObject).length === 0) {
+							throw new NodeApiError(this.getNode(), {
+								message: 'Invalid query structure',
+								description: 'The query parameter must contain a valid "query" object. Example: {"query": {"match_all": {}}}. If you want all documents, leave the query parameter empty.',
+							} as JsonObject);
 						}
-						Object.assign(qs, rest);
-						qs._source = true;
+
+						Object.assign(body, parsedQuery);
 					}
 
-					const returnAll = this.getNodeParameter('returnAll', 0);
+					// Execute search with generic function
+					responseData = await executeDocumentSearch.call(
+						this,
+						indexId as string,
+						body,
+						options,
+						returnAll,
+						undefined,
+						i,
+					);
 
-					if (returnAll) {
-						//Defines the number of hits to return. Defaults to 10. By default, you cannot page through more than 10,000 hits
-						qs.size = 10000;
-						if (qs.sort) {
-							responseData = await openSearchApiRequestAllItems.call(
-								this,
-								indexId as string,
-								body,
-								qs,
-							);
-						} else {
-							responseData = await openSearchApiRequest.call(
-								this,
-								'GET',
-								`/${indexId}/_search`,
-								body,
-								qs,
-							);
-							responseData = responseData.hits.hits;
-						}
-					} else {
-						qs.size = this.getNodeParameter('limit', 0);
-
-						responseData = await openSearchApiRequest.call(
-							this,
-							'GET',
-							`/${indexId}/_search`,
-							body,
-							qs,
-						);
-						responseData = responseData.hits.hits;
-					}
-
-					const simple = this.getNodeParameter('simple', 0) as IDataObject;
-
+					// Apply simple mapping if requested
 					if (simple) {
-						responseData = responseData.map((item: IDataObject) => {
-							return {
-								_id: item._id,
-								...(item._source as IDataObject),
-							};
-						});
+						responseData = applySimpleMapping(responseData);
+					}
+				} else if (operation === 'search') {
+					// ----------------------------------------
+					//             document: search
+					// ----------------------------------------
+
+					const indexId = this.getNodeParameter('indexId', i);
+					const queryJson = this.getNodeParameter('query', i) as string;
+					const options = this.getNodeParameter('options', i) as DocumentSearchOptions;
+					const returnAll = this.getNodeParameter('returnAll', i);
+					const simple = this.getNodeParameter('simple', i) as boolean;
+
+					const body = {} as IDataObject;
+
+					// Parse the query JSON
+					try {
+						const parsedQuery = jsonParse(queryJson, { errorMessage: "Invalid JSON in 'Query' parameter" }) as IDataObject;
+						Object.assign(body, parsedQuery);
+					} catch (error) {
+						throw new NodeApiError(this.getNode(), {
+							message: 'Invalid query JSON',
+							description: 'The query parameter must be valid JSON. Example: {"query": {"match_all": {}}}',
+						} as JsonObject);
+					}
+
+					// Execute search with generic function
+					responseData = await executeDocumentSearch.call(
+						this,
+						indexId as string,
+						body,
+						options,
+						returnAll,
+						undefined,
+						i,
+					);
+
+					// Apply simple mapping if requested
+					if (simple) {
+						responseData = applySimpleMapping(responseData);
 					}
 				} else if (operation === 'create') {
 					// ----------------------------------------
 					//             document: create
 					// ----------------------------------------
 
-					// https://www.elastic.co/guide/en/openSearch/reference/current/docs-index_.html
-
-					const body: IDataObject = {};
-
-					const dataToSend = this.getNodeParameter('dataToSend', 0) as
-						| 'defineBelow'
-						| 'autoMapInputData';
-
-					if (dataToSend === 'defineBelow') {
-						const fields = this.getNodeParameter('fieldsUi.fieldValues', i, []) as FieldsUiValues;
-						// biome-ignore lint/suspicious/noAssignInExpressions: <explanation>
-						// biome-ignore lint/complexity/noForEach: <explanation>
-						fields.forEach(({ fieldId, fieldValue }) => (body[fieldId] = fieldValue));
-					} else {
-						const inputData = items[i].json;
-						const rawInputsToIgnore = this.getNodeParameter('inputsToIgnore', i) as string;
-						const inputsToIgnore = rawInputsToIgnore.split(',').map((c) => c.trim());
-
-						for (const key of Object.keys(inputData)) {
-							if (inputsToIgnore.includes(key)) continue;
-							body[key] = inputData[key];
-						}
-					}
-
-					const qs = {} as IDataObject;
+					const indexId = this.getNodeParameter('indexId', i) as string;
 					const additionalFields = this.getNodeParameter('additionalFields', i);
+					const { documentId } = additionalFields;
+					const dataToSend = this.getNodeParameter('dataToSend', 0) as 'defineBelow' | 'autoMapInputData';
 
+					// Build document body
+					const body = buildDocumentBody.call(this, items, i, dataToSend);
+
+					// Handle additional fields for query string
+					const qs = {} as IDataObject;
 					if (Object.keys(additionalFields).length) {
 						Object.assign(qs, omit(additionalFields, ['documentId']));
 					}
 
-					const indexId = this.getNodeParameter('indexId', i);
-					const { documentId } = additionalFields;
-
 					if (bulkOperation) {
-						bulkBody[i] = JSON.stringify({
-							index: {
-								_index: indexId,
-								_id: documentId,
-							},
-						});
-						bulkBody[i] += `\n${JSON.stringify(body)}`;
+						handleBulkOperation(bulkBody, i, 'index', indexId, documentId as string, body);
 					} else {
-						if (documentId) {
-							const endpoint = `/${indexId}/_doc/${documentId}`;
-							responseData = await openSearchApiRequest.call(this, 'PUT', endpoint, body);
-						} else {
-							const endpoint = `/${indexId}/_doc`;
-							responseData = await openSearchApiRequest.call(this, 'POST', endpoint, body);
-						}
+						const method = documentId ? 'PUT' : 'POST';
+						responseData = await executeDocumentOperation.call(this, method, indexId, documentId as string, body);
 					}
 				} else if (operation === 'update') {
 					// ----------------------------------------
 					//             document: update
 					// ----------------------------------------
 
-					// https://www.elastic.co/guide/en/openSearch/reference/current/docs-update.html
+					const indexId = this.getNodeParameter('indexId', i) as string;
+					const documentId = this.getNodeParameter('documentId', i) as string;
+					const dataToSend = this.getNodeParameter('dataToSend', 0) as 'defineBelow' | 'autoMapInputData';
 
-					const body = { doc: {} } as { doc: { [key: string]: string } };
+					// Build document body and wrap in "doc" for update
+					const docBody = buildDocumentBody.call(this, items, i, dataToSend);
+					const body = { doc: docBody };
 
-					const dataToSend = this.getNodeParameter('dataToSend', 0) as
-						| 'defineBelow'
-						| 'autoMapInputData';
-
-					if (dataToSend === 'defineBelow') {
-						const fields = this.getNodeParameter('fieldsUi.fieldValues', i, []) as FieldsUiValues;
-						// biome-ignore lint/suspicious/noAssignInExpressions: <explanation>
-						// biome-ignore lint/complexity/noForEach: <explanation>
-						fields.forEach(({ fieldId, fieldValue }) => (body.doc[fieldId] = fieldValue));
-					} else {
-						const inputData = items[i].json;
-						const rawInputsToIgnore = this.getNodeParameter('inputsToIgnore', i) as string;
-						const inputsToIgnore = rawInputsToIgnore.split(',').map((c) => c.trim());
-
-						for (const key of Object.keys(inputData)) {
-							if (inputsToIgnore.includes(key)) continue;
-							body.doc[key] = inputData[key] as string;
-						}
-					}
-
-					const indexId = this.getNodeParameter('indexId', i);
-					const documentId = this.getNodeParameter('documentId', i);
-
-					const endpoint = `/${indexId}/_update/${documentId}`;
 					if (bulkOperation) {
-						bulkBody[i] = JSON.stringify({
-							update: {
-								_index: indexId,
-								_id: documentId,
-							},
-						});
-						bulkBody[i] += `\n${JSON.stringify(body)}`;
+						handleBulkOperation(bulkBody, i, 'update', indexId, documentId, body);
 					} else {
-						responseData = await openSearchApiRequest.call(this, 'POST', endpoint, body);
+						responseData = await executeDocumentOperation.call(this, 'POST', indexId, documentId, body);
 					}
 				}
 			} else if (resource === 'index') {
@@ -315,17 +259,11 @@ export class OpenSearch implements INodeType {
 				// https://www.elastic.co/guide/en/openSearch/reference/current/indices.html
 
 				if (operation === 'create') {
-					// ----------------------------------------
-					//              index: create
-					// ----------------------------------------
-
-					// https://www.elastic.co/guide/en/openSearch/reference/current/indices-create-index.html
-
-					const indexId = this.getNodeParameter('indexId', i);
+					const indexId = this.getNodeParameter('indexId', i) as string;
+					const additionalFields = this.getNodeParameter('additionalFields', i);
 
 					const body = {} as IDataObject;
 					const qs = {} as IDataObject;
-					const additionalFields = this.getNodeParameter('additionalFields', i);
 
 					if (Object.keys(additionalFields).length) {
 						const { aliases, mappings, settings, ...rest } = additionalFields;
@@ -333,53 +271,31 @@ export class OpenSearch implements INodeType {
 						Object.assign(qs, rest);
 					}
 
-					responseData = await openSearchApiRequest.call(this, 'PUT', `/${indexId}`);
+					responseData = await executeIndexOperation.call(this, 'PUT', indexId, body, qs);
 					responseData = { id: indexId, ...responseData };
-					// biome-ignore lint/performance/noDelete: <explanation>
 					delete responseData.index;
 				} else if (operation === 'delete') {
-					// ----------------------------------------
-					//              index: delete
-					// ----------------------------------------
-
-					// https://www.elastic.co/guide/en/openSearch/reference/current/indices-delete-index.html
-
-					const indexId = this.getNodeParameter('indexId', i);
-
-					responseData = await openSearchApiRequest.call(this, 'DELETE', `/${indexId}`);
+					const indexId = this.getNodeParameter('indexId', i) as string;
+					responseData = await executeIndexOperation.call(this, 'DELETE', indexId);
 					responseData = { success: true };
 				} else if (operation === 'get') {
-					// ----------------------------------------
-					//              index: get
-					// ----------------------------------------
-
-					// https://www.elastic.co/guide/en/openSearch/reference/current/indices-get-index.html
-
 					const indexId = this.getNodeParameter('indexId', i) as string;
-
-					const qs = {} as IDataObject;
 					const additionalFields = this.getNodeParameter('additionalFields', i);
 
+					const qs = {} as IDataObject;
 					if (Object.keys(additionalFields).length) {
 						Object.assign(qs, additionalFields);
 					}
 
-					responseData = await openSearchApiRequest.call(this, 'GET', `/${indexId}`, {}, qs);
+					responseData = await executeIndexOperation.call(this, 'GET', indexId, undefined, qs);
 					responseData = { id: indexId, ...responseData[indexId] };
 				} else if (operation === 'getAll') {
-					// ----------------------------------------
-					//              index: getAll
-					// ----------------------------------------
-
-					// https://www.elastic.co/guide/en/openSearch/reference/current/indices-aliases.html
-
-					responseData = await openSearchApiRequest.call(this, 'GET', '/_aliases');
+					responseData = await executeIndexOperation.call(this, 'GET', 'getAll');
 					responseData = Object.keys(responseData as IDataObject).map((index) => ({
 						indexId: index,
 					}));
 
 					const returnAll = this.getNodeParameter('returnAll', i);
-
 					if (!returnAll) {
 						const limit = this.getNodeParameter('limit', i);
 						responseData = responseData.slice(0, limit);
